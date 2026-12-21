@@ -38,14 +38,14 @@ class SyncMasterInitialJob
      * Crea un nuevo job de sync inicial para una conexión.
      * Si ya existe uno pausado, lo reanuda.
      */
-    public static function startOrResume($idConnection)
+    public static function startOrResume($idConnection, $skipImages = false)
     {
         // Comprobar si hay un job pausado o en curso
         $existing = Db::getInstance()->getRow(
             'SELECT * FROM `' . _DB_PREFIX_ . 'sync_initial_job`
              WHERE id_connection = ' . (int)$idConnection . '
              AND status IN (\'pending\', \'running\', \'paused\')
-             ORDER BY date_add DESC LIMIT 1'
+             ORDER BY date_add DESC'
         );
 
         if ($existing) {
@@ -58,11 +58,12 @@ class SyncMasterInitialJob
         }
 
         // Contar entidades del master para calcular lotes
-        $connection  = self::getConnection($idConnection);
-        $batchSize   = (int)(isset($connection['batch_size']) ? $connection['batch_size'] : 50);
-        $totalProds  = self::countProducts();
+        $connection   = self::getConnection($idConnection);
+        $batchSize    = (int)(isset($connection['batch_size']) ? $connection['batch_size'] : 50);
+        $catFilter    = isset($connection['category_filter']) ? $connection['category_filter'] : '';
+        $totalProds   = self::countProducts($catFilter);
         $totalBatches = ceil($totalProds / $batchSize)
-            + ceil(self::countCategories() / $batchSize)
+            + ceil(self::countCategories($catFilter) / $batchSize)
             + ceil(self::countManufacturers() / $batchSize)
             + 2; // attributes + features (se cuenta al llegar)
 
@@ -76,6 +77,7 @@ class SyncMasterInitialJob
             'processed_items' => 0,
             'failed_items'    => 0,
             'batch_size'      => $batchSize,
+            'skip_images'     => $skipImages ? 1 : 0,
             'progress_pct'    => 0,
             'started_at'      => date('Y-m-d H:i:s'),
             'last_activity'   => date('Y-m-d H:i:s'),
@@ -97,8 +99,28 @@ class SyncMasterInitialJob
      */
     public static function processNextBatch($idJob)
     {
+        // Un solo proceso a la vez por trabajo (el panel y el cron pueden coincidir)
+        Db::getInstance()->execute(
+            'UPDATE `' . _DB_PREFIX_ . 'sync_initial_job`
+             SET locked_until = DATE_ADD(NOW(), INTERVAL 300 SECOND)
+             WHERE id_job = ' . (int)$idJob . ' AND (locked_until IS NULL OR locked_until < NOW())'
+        );
+        if (!Db::getInstance()->Affected_Rows()) {
+            return ['done' => false, 'busy' => true, 'message' => 'Otro proceso está enviando un lote de este trabajo; se sigue en unos segundos.'];
+        }
+        try {
+            return self::runBatch($idJob);
+        } finally {
+            Db::getInstance()->execute('UPDATE `' . _DB_PREFIX_ . 'sync_initial_job` SET locked_until = NULL WHERE id_job = ' . (int)$idJob);
+        }
+    }
+
+    private static function runBatch($idJob)
+    {
         $job = Db::getInstance()->getRow(
-            'SELECT j.*, c.remote_url, c.api_key, c.api_secret, c.batch_size, c.timeout, c.batch_delay
+            'SELECT j.*, c.remote_url, c.api_key, c.api_secret, c.batch_size, c.timeout,
+                    c.batch_delay, c.category_filter,
+                    COALESCE(c.lang_filter, \'\') AS lang_filter
              FROM `' . _DB_PREFIX_ . 'sync_initial_job` j
              INNER JOIN `' . _DB_PREFIX_ . 'sync_connections` c
                  ON c.id_connection = j.id_connection
@@ -113,8 +135,15 @@ class SyncMasterInitialJob
             return ['done' => true, 'progress' => 100, 'phase' => $job['phase']];
         }
 
+        // Si el job está pausado/fallido, auto-reanudar para que el admin
+        // pueda reintentar con un solo clic (el botón "▶ Reanudar")
         if ($job['status'] === 'paused' || $job['status'] === 'failed') {
-            return ['done' => false, 'error' => 'Job pausado o fallido', 'status' => $job['status']];
+            Db::getInstance()->update('sync_initial_job', [
+                'status'        => 'running',
+                'error_log'     => null,
+                'last_activity' => date('Y-m-d H:i:s'),
+            ], 'id_job = ' . (int)$idJob);
+            $job['status'] = 'running';
         }
 
         // Actualizar actividad
@@ -122,18 +151,21 @@ class SyncMasterInitialJob
             'last_activity' => date('Y-m-d H:i:s'),
         ], 'id_job = ' . (int)$idJob);
 
-        $phase     = $job['phase'];
-        $batchSize = (int)$job['batch_size'];
-        $offset    = (int)$job['processed_items']; // dentro de la fase actual
+        $phase       = $job['phase'];
+        $batchSize   = (int)$job['batch_size'];
+        $offset      = (int)$job['processed_items']; // dentro de la fase actual
+        $skipImages  = !empty($job['skip_images']);
+        $catFilter   = isset($job['category_filter']) ? $job['category_filter'] : '';
+        $langFilter  = isset($job['lang_filter']) ? $job['lang_filter'] : '';
 
         $start = microtime(true);
 
         // Obtener el lote de entidades según la fase
-        $items = self::getItemsBatch($phase, $offset, $batchSize);
+        $items = self::getItemsBatch($phase, $offset, $batchSize, $catFilter);
 
         // Si no hay más items en esta fase → pasar a la siguiente
         if (empty($items)) {
-            $nextPhase = self::getNextPhase($phase);
+            $nextPhase = self::getNextPhase($phase, $skipImages);
 
             if ($nextPhase === null) {
                 // Todas las fases completadas
@@ -164,20 +196,40 @@ class SyncMasterInitialJob
         // Serializar el lote
         $serialized = self::serializeBatch($phase, $items, $job);
 
-        // Enviar al slave
+        // Enviar al slave — usar mínimo 120s para lotes del sync inicial
         $api    = new SyncMasterApi($job['remote_url'], $job['api_key'], $job['api_secret']);
         $result = $api->sendBatch(
             $serialized,
             $phase,
             (int)$job['current_batch'] + 1,
             $idJob,
-            (int)$job['timeout']
+            max((int)$job['timeout'], 120)
         );
 
         $durationMs = (int)((microtime(true) - $start) * 1000);
         $itemsSent  = count($items);
-        $itemsOk    = $result['success'] ? $itemsSent : 0;
-        $itemsFail  = $result['success'] ? 0 : $itemsSent;
+
+        // Leer el ok/fail real que devuelve el slave (207 = parcial, 200 = todo ok)
+        $resp       = [];
+        $respErrors = [];
+        if ($result['success']) {
+            $resp       = isset($result['response']) ? $result['response'] : [];
+            $itemsOk    = isset($resp['ok'])     ? (int)$resp['ok']     : $itemsSent;
+            $itemsFail  = isset($resp['failed']) ? (int)$resp['failed'] : 0;
+            $respErrors = isset($resp['errors']) ? (array)$resp['errors'] : [];
+        } else {
+            $itemsOk   = 0;
+            $itemsFail = $itemsSent;
+        }
+
+        // Construir mensaje de error para el log
+        if (!$result['success']) {
+            $batchErrorMsg = isset($result['error']) ? $result['error'] : 'la tienda hija no devolvió ningún motivo (revisa sus Registros)';
+        } elseif (!empty($respErrors)) {
+            $batchErrorMsg = implode(' | ', array_slice($respErrors, 0, 5));
+        } else {
+            $batchErrorMsg = null;
+        }
 
         // Log del lote
         Db::getInstance()->insert('sync_initial_batch', [
@@ -191,21 +243,43 @@ class SyncMasterInitialJob
             'items_failed' => $itemsFail,
             'status'       => $result['success'] ? 'done' : 'failed',
             'duration_ms'  => $durationMs,
-            'error_msg'    => $result['success'] ? null : pSQL(substr((isset($result['error']) ? $result['error'] : ''), 0, 500)),
+            'error_msg'    => $batchErrorMsg ? pSQL(substr($batchErrorMsg, 0, 1000)) : null,
             'date_add'     => date('Y-m-d H:i:s'),
         ]);
 
         if (!$result['success']) {
-            // Fallo en el lote → pausar el job para que el admin decida
+            $errMsg = isset($result['error']) ? $result['error'] : 'la tienda hija no devolvió ningún motivo (revisa sus Registros)';
+
+            // Distinguir error de red (timeout/cURL) de error de aplicación
+            $isNetworkError = (
+                stripos($errMsg, 'cURL') !== false ||
+                stripos($errMsg, 'timed out') !== false ||
+                stripos($errMsg, 'Connection') !== false ||
+                stripos($errMsg, 'Could not resolve') !== false
+            );
+
+            if ($isNetworkError) {
+                // Error de red: NO pausar — el siguiente cron reintentará el mismo lote
+                // (processed_items no avanzó, por lo que el lote se volverá a intentar)
+                return [
+                    'done'   => false,
+                    'error'  => $errMsg,
+                    'retry'  => true,
+                    'phase'  => $phase,
+                    'batch'  => (int)$job['current_batch'] + 1,
+                ];
+            }
+
+            // Error de aplicación → pausar el job
             Db::getInstance()->update('sync_initial_job', [
                 'status'       => 'paused',
                 'failed_items' => (int)$job['failed_items'] + $itemsFail,
-                'error_log'    => pSQL('Lote ' . ((int)$job['current_batch'] + 1) . ': ' . $result['error']),
+                'error_log'    => pSQL('Lote ' . ((int)$job['current_batch'] + 1) . ': ' . $errMsg),
             ], 'id_job = ' . (int)$idJob);
 
             return [
                 'done'    => false,
-                'error'   => $result['error'],
+                'error'   => $errMsg,
                 'phase'   => $phase,
                 'batch'   => (int)$job['current_batch'] + 1,
                 'paused'  => true,
@@ -244,14 +318,49 @@ class SyncMasterInitialJob
     // OBTENER ITEMS POR FASE
     // =========================================================================
 
-    private static function getItemsBatch($phase, $offset, $limit)
+    private static function getItemsBatch($phase, $offset, $limit, $categoryFilter = '')
     {
+        // Normalizar filtro de categorías
+        $catIds = [];
+        if (!empty($categoryFilter)) {
+            foreach (explode(',', $categoryFilter) as $cid) {
+                $cid = (int)$cid;
+                if ($cid > 0) {
+                    $catIds[] = $cid;
+                }
+            }
+        }
+        $hasCatFilter = !empty($catIds);
+        $catIn        = $hasCatFilter ? implode(',', $catIds) : '';
+
         switch ($phase) {
             case self::PHASE_CATEGORIES:
+                if ($hasCatFilter) {
+                    // Exportar solo las categorías seleccionadas + sus ancestros
+                    // (necesarios para que el slave pueda reconstruir el árbol correctamente)
+                    return Db::getInstance()->executeS(
+                        'SELECT DISTINCT c.id_category
+                         FROM `' . _DB_PREFIX_ . 'category` c
+                         WHERE c.id_category > 2
+                           AND (
+                             c.id_category IN (' . $catIn . ')
+                             OR EXISTS (
+                                 SELECT 1 FROM `' . _DB_PREFIX_ . 'category` sel
+                                 WHERE sel.id_category IN (' . $catIn . ')
+                                   AND c.nleft < sel.nleft
+                                   AND c.nright > sel.nright
+                                   AND c.id_category > 2
+                             )
+                           )
+                         ORDER BY c.nleft ASC
+                         LIMIT ' . (int)$limit . ' OFFSET ' . (int)$offset
+                    );
+                }
+                // Por nleft: el padre siempre llega antes que sus hijas
                 return Db::getInstance()->executeS(
                     'SELECT id_category FROM `' . _DB_PREFIX_ . 'category`
                      WHERE id_category > 2
-                     ORDER BY id_parent ASC, id_category ASC
+                     ORDER BY nleft ASC, id_category ASC
                      LIMIT ' . (int)$limit . ' OFFSET ' . (int)$offset
                 );
 
@@ -278,6 +387,17 @@ class SyncMasterInitialJob
                 );
 
             case self::PHASE_PRODUCTS:
+                if ($hasCatFilter) {
+                    return Db::getInstance()->executeS(
+                        'SELECT DISTINCT p.id_product
+                         FROM `' . _DB_PREFIX_ . 'product` p
+                         INNER JOIN `' . _DB_PREFIX_ . 'category_product` cp
+                             ON cp.id_product = p.id_product
+                         WHERE cp.id_category IN (' . $catIn . ')
+                         ORDER BY p.id_product ASC
+                         LIMIT ' . (int)$limit . ' OFFSET ' . (int)$offset
+                    );
+                }
                 return Db::getInstance()->executeS(
                     'SELECT id_product FROM `' . _DB_PREFIX_ . 'product`
                      ORDER BY id_product ASC
@@ -287,11 +407,28 @@ class SyncMasterInitialJob
             case self::PHASE_IMAGES:
                 // Imágenes: la slave las descarga directamente via URL
                 // Aquí solo mandamos los metadatos + URL
+                if ($hasCatFilter) {
+                    return Db::getInstance()->executeS(
+                        'SELECT i.id_image, i.id_product
+                         FROM `' . _DB_PREFIX_ . 'image` i
+                         INNER JOIN `' . _DB_PREFIX_ . 'category_product` cp
+                             ON cp.id_product = i.id_product
+                         WHERE cp.id_category IN (' . $catIn . ')
+                         GROUP BY i.id_image
+                         ORDER BY i.id_product ASC, i.position ASC
+                         LIMIT ' . (int)$limit . ' OFFSET ' . (int)$offset
+                    );
+                }
                 return Db::getInstance()->executeS(
                     'SELECT id_image, id_product FROM `' . _DB_PREFIX_ . 'image`
                      ORDER BY id_product ASC, position ASC
                      LIMIT ' . (int)$limit . ' OFFSET ' . (int)$offset
                 );
+
+            case self::PHASE_VERIFICATION:
+                // Un único "comando" que le dice al slave que enlace
+                // las imágenes de combinaciones pendientes de la fase de productos
+                return $offset === 0 ? [['cmd' => 'link_comb_images']] : [];
 
             default:
                 return [];
@@ -305,13 +442,16 @@ class SyncMasterInitialJob
     private static function serializeBatch($phase, $items, $job)
     {
         $idLang      = SyncMasterVersionCompat::getDefaultLangId();
+        $defaultIso  = Language::getIsoById($idLang);
+        $languages   = SyncMasterVersionCompat::getSyncLanguages(isset($job['lang_filter']) ? $job['lang_filter'] : '');
         $fieldConfig = SyncMasterFieldConfig::getForConnection((int)$job['id_connection']);
         $serialized  = [];
 
         foreach ($items as $item) {
             switch ($phase) {
                 case self::PHASE_CATEGORIES:
-                    $data = SyncMasterSerializer::serializeCategory((int)$item['id_category']);
+                    $langFilter = isset($job['lang_filter']) ? $job['lang_filter'] : '';
+                    $data = SyncMasterSerializer::serializeCategory((int)$item['id_category'], $langFilter);
                     break;
 
                 case self::PHASE_MANUFACTURERS:
@@ -326,64 +466,72 @@ class SyncMasterInitialJob
                     break;
 
                 case self::PHASE_ATTRIBUTES:
-                    $group = new AttributeGroup((int)$item['id_attribute_group'], $idLang);
+                    $idGroup = (int)$item['id_attribute_group'];
+                    $group = Db::getInstance()->getRow('SELECT is_color_group FROM `' . _DB_PREFIX_ . 'attribute_group` WHERE id_attribute_group = ' . $idGroup);
                     $attrs = Db::getInstance()->executeS(
-                        'SELECT a.id_attribute, al.name
-                         FROM `' . _DB_PREFIX_ . 'attribute` a
-                         LEFT JOIN `' . _DB_PREFIX_ . 'attribute_lang` al
-                             ON al.id_attribute = a.id_attribute AND al.id_lang = ' . (int)$idLang . '
-                         WHERE a.id_attribute_group = ' . (int)$item['id_attribute_group']
-                    );
+                        'SELECT id_attribute, color FROM `' . _DB_PREFIX_ . 'attribute` WHERE id_attribute_group = ' . $idGroup
+                    ) ?: [];
+                    foreach ($attrs as &$a) {
+                        $a['names'] = self::namesByIso('attribute_lang', 'id_attribute', (int)$a['id_attribute'], 'name', $languages);
+                        $a['name']  = isset($a['names'][$defaultIso]) ? $a['names'][$defaultIso] : reset($a['names']);
+                    }
+                    unset($a);
+                    $names = self::namesByIso('attribute_group_lang', 'id_attribute_group', $idGroup, 'name', $languages);
                     $data = [
-                        'entity'        => 'attribute_group',
-                        'master_id'     => (int)$item['id_attribute_group'],
-                        'name'          => $group->name,
-                        'is_color'      => (bool)$group->is_color_group,
-                        'attributes'    => $attrs,
+                        'entity'     => 'attribute_group',
+                        'master_id'  => $idGroup,
+                        'name'       => isset($names[$defaultIso]) ? $names[$defaultIso] : reset($names),
+                        'names'      => $names,
+                        'is_color'   => $group ? (bool)$group['is_color_group'] : false,
+                        'attributes' => $attrs,
                     ];
                     break;
 
                 case self::PHASE_FEATURES:
-                    $feature = new Feature((int)$item['id_feature'], $idLang);
-                    $values  = Db::getInstance()->executeS(
-                        'SELECT fv.id_feature_value, fvl.value
-                         FROM `' . _DB_PREFIX_ . 'feature_value` fv
-                         LEFT JOIN `' . _DB_PREFIX_ . 'feature_value_lang` fvl
-                             ON fvl.id_feature_value = fv.id_feature_value
-                             AND fvl.id_lang = ' . (int)$idLang . '
-                         WHERE fv.id_feature = ' . (int)$item['id_feature'] . '
-                         AND fv.custom = 0'
-                    );
+                    $idFeature = (int)$item['id_feature'];
+                    $values = Db::getInstance()->executeS(
+                        'SELECT id_feature_value FROM `' . _DB_PREFIX_ . 'feature_value` WHERE id_feature = ' . $idFeature . ' AND custom = 0'
+                    ) ?: [];
+                    foreach ($values as &$v) {
+                        $v['values'] = self::namesByIso('feature_value_lang', 'id_feature_value', (int)$v['id_feature_value'], 'value', $languages);
+                        $v['value']  = isset($v['values'][$defaultIso]) ? $v['values'][$defaultIso] : reset($v['values']);
+                    }
+                    unset($v);
+                    $names = self::namesByIso('feature_lang', 'id_feature', $idFeature, 'name', $languages);
                     $data = [
                         'entity'    => 'feature',
-                        'master_id' => (int)$item['id_feature'],
-                        'name'      => $feature->name,
+                        'master_id' => $idFeature,
+                        'name'      => isset($names[$defaultIso]) ? $names[$defaultIso] : reset($names),
+                        'names'     => $names,
                         'values'    => $values,
                     ];
                     break;
 
                 case self::PHASE_PRODUCTS:
+                    // Sin imágenes: van en su propia fase (o no van, si el trabajo es «sin imágenes»)
                     $data = SyncMasterSerializer::serializeProduct(
                         (int)$item['id_product'],
-                        $fieldConfig
+                        $fieldConfig,
+                        isset($job['lang_filter']) ? $job['lang_filter'] : '',
+                        isset($job['category_filter']) ? $job['category_filter'] : '',
+                        false
                     );
                     if ($data) {
-                        // Aplicar regla de precio
                         $data = SyncMasterPriceRule::apply($data, (int)$job['id_connection']);
-                        $data['action'] = 'create';
+                        $data['action'] = 'update';
                     }
                     break;
 
                 case self::PHASE_IMAGES:
-                    $baseUrl = SyncMasterVersionCompat::getShopBaseUrl();
-                    $idImage = (int)$item['id_image'];
+                    $data = SyncMasterSerializer::serializeImage((int)$item['id_image'], $languages);
+                    break;
+
+                case self::PHASE_VERIFICATION:
+                    // Comando para que el slave resuelva los enlaces combinación→imagen
+                    // que quedaron pendientes durante la fase de productos
                     $data = [
-                        'entity'      => 'image',
-                        'id_image'    => $idImage,
-                        'id_product'  => (int)$item['id_product'],
-                        'url'         => $baseUrl . '/img/p/'
-                            . Image::getImgFolderStatic($idImage)
-                            . $idImage . '.jpg',
+                        'entity' => 'command',
+                        'cmd'    => $item['cmd'],
                     ];
                     break;
 
@@ -403,18 +551,35 @@ class SyncMasterInitialJob
     // HELPERS
     // =========================================================================
 
-    private static function getNextPhase($currentPhase)
+    /** Valor de un campo de una tabla _lang en cada idioma (ISO) */
+    private static function namesByIso($table, $key, $id, $field, $languages)
     {
-        $idx = array_search($currentPhase, self::PHASES);
-        if ($idx === false || $idx >= count(self::PHASES) - 1) {
+        $out = [];
+        foreach ($languages as $lang) {
+            $out[$lang['iso_code']] = (string)Db::getInstance()->getValue(
+                'SELECT `' . bqSQL($field) . '` FROM `' . _DB_PREFIX_ . bqSQL($table) . '`
+                 WHERE `' . bqSQL($key) . '` = ' . (int)$id . ' AND id_lang = ' . (int)$lang['id_lang']
+            );
+        }
+        return $out;
+    }
+
+    private static function getNextPhase($currentPhase, $skipImages = false)
+    {
+        $phases = self::PHASES;
+        if ($skipImages) {
+            $phases = array_values(array_diff($phases, [self::PHASE_IMAGES, self::PHASE_VERIFICATION]));
+        }
+        $idx = array_search($currentPhase, $phases);
+        if ($idx === false || $idx >= count($phases) - 1) {
             return null;
         }
-        return self::PHASES[$idx + 1];
+        return $phases[$idx + 1];
     }
 
     private static function calcProgress($job, $currentPhase)
     {
-        // Estimación simple basada en fase + items
+        // Pesos de cada fase sobre el total (suma = 100)
         $phaseWeights = [
             self::PHASE_CATEGORIES    => 5,
             self::PHASE_MANUFACTURERS => 2,
@@ -425,33 +590,100 @@ class SyncMasterInitialJob
             self::PHASE_VERIFICATION  => 2,
         ];
 
-        $totalWeight  = array_sum($phaseWeights);
-        $doneWeight   = 0;
+        $totalWeight   = array_sum($phaseWeights);
+        $doneWeight    = 0;
         $currentWeight = 0;
 
         foreach (self::PHASES as $phase) {
             if ($phase === $currentPhase) {
-                // Progreso dentro de la fase actual
-                $total = max(1, (int)$job['total_items']);
-                $done  = (int)$job['processed_items'];
+                // Progreso dentro de la fase actual usando el total de esa fase
+                $phaseTotal = self::countPhaseItems($phase, isset($job['category_filter']) ? $job['category_filter'] : '');
+                $total      = max(1, $phaseTotal);
+                $done       = min((int)$job['processed_items'], $total);
                 $currentWeight = $phaseWeights[$phase] * ($done / $total);
                 break;
             }
             $doneWeight += (isset($phaseWeights[$phase]) ? $phaseWeights[$phase] : 0);
         }
 
-        return (int)(($doneWeight + $currentWeight) / $totalWeight * 100);
+        // Nunca devolver 100 aquí (solo cuando done=true); cap a 99
+        return min(99, (int)(($doneWeight + $currentWeight) / $totalWeight * 100));
     }
 
-    private static function countProducts()
+    private static function countPhaseItems($phase, $catFilter = '')
     {
+        switch ($phase) {
+            case self::PHASE_CATEGORIES:
+                return self::countCategories($catFilter);
+            case self::PHASE_MANUFACTURERS:
+                return self::countManufacturers();
+            case self::PHASE_PRODUCTS:
+                return self::countProducts($catFilter);
+            case self::PHASE_IMAGES:
+                return (int)Db::getInstance()->getValue(
+                    'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'image`'
+                );
+            case self::PHASE_VERIFICATION:
+                return 1; // un único comando link_comb_images
+            default:
+                return 10; // attributes/features: tamaño estimado pequeño
+        }
+    }
+
+    private static function countProducts($categoryFilter = '')
+    {
+        $catIds = [];
+        if (!empty($categoryFilter)) {
+            foreach (explode(',', $categoryFilter) as $cid) {
+                $cid = (int)$cid;
+                if ($cid > 0) {
+                    $catIds[] = $cid;
+                }
+            }
+        }
+        if (!empty($catIds)) {
+            return (int)Db::getInstance()->getValue(
+                'SELECT COUNT(DISTINCT p.id_product)
+                 FROM `' . _DB_PREFIX_ . 'product` p
+                 INNER JOIN `' . _DB_PREFIX_ . 'category_product` cp
+                     ON cp.id_product = p.id_product
+                 WHERE cp.id_category IN (' . implode(',', $catIds) . ')'
+            );
+        }
         return (int)Db::getInstance()->getValue(
             'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'product`'
         );
     }
 
-    private static function countCategories()
+    private static function countCategories($categoryFilter = '')
     {
+        $catIds = [];
+        if (!empty($categoryFilter)) {
+            foreach (explode(',', $categoryFilter) as $cid) {
+                $cid = (int)$cid;
+                if ($cid > 0) {
+                    $catIds[] = $cid;
+                }
+            }
+        }
+        if (!empty($catIds)) {
+            $catIn = implode(',', $catIds);
+            return (int)Db::getInstance()->getValue(
+                'SELECT COUNT(DISTINCT c.id_category)
+                 FROM `' . _DB_PREFIX_ . 'category` c
+                 WHERE c.id_category > 2
+                   AND (
+                     c.id_category IN (' . $catIn . ')
+                     OR EXISTS (
+                         SELECT 1 FROM `' . _DB_PREFIX_ . 'category` sel
+                         WHERE sel.id_category IN (' . $catIn . ')
+                           AND c.nleft < sel.nleft
+                           AND c.nright > sel.nright
+                           AND c.id_category > 2
+                     )
+                   )'
+            );
+        }
         return (int)Db::getInstance()->getValue(
             'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'category` WHERE id_category > 2'
         );

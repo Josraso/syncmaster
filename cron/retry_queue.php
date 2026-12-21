@@ -1,62 +1,36 @@
 <?php
 /**
- * SyncMaster Pro — Cron: procesar cola de reintentos
+ * SyncMaster — cron por línea de comandos (Plesk > Tareas programadas > Ejecutar un comando):
+ *   php /ruta/a/la/tienda/modules/syncmaster/cron/retry_queue.php
  *
- * Configurar en crontab (cada minuto):
- * * * * * * php /ruta/a/prestashop/modules/syncmaster/cron/retry_queue.php
+ * Por URL usa el del panel del módulo (index.php?fc=module&module=syncmaster&controller=cron&token=…):
+ * PrestaShop 8.1/9 bloquea los .php sueltos dentro de modules/.
  *
- * O vía URL (con token de seguridad):
- * https://tutienda.com/modules/syncmaster/cron/retry_queue.php?token=TU_TOKEN
+ * @author    josra
  */
 
-// Localizar PrestaShop
 $psRoot = realpath(dirname(__FILE__) . '/../../../');
-if (!file_exists($psRoot . '/config/config.inc.php')) {
-    // Buscar subiendo niveles (en caso de instalación no estándar)
-    for ($i = 0; $i < 5; $i++) {
-        $psRoot = realpath($psRoot . '/../');
-        if (file_exists($psRoot . '/config/config.inc.php')) {
-            break;
-        }
-    }
+if (!$psRoot || !file_exists($psRoot . '/config/config.inc.php')) {
+    die('No se encuentra la instalación de PrestaShop.' . PHP_EOL);
 }
-
-if (!file_exists($psRoot . '/config/config.inc.php')) {
-    die('ERROR: No se pudo localizar la instalación de PrestaShop.');
-}
-
-define('_PS_ADMIN_DIR_', $psRoot . '/admin');
-
 require_once $psRoot . '/config/config.inc.php';
-require_once _PS_MODULE_DIR_ . 'syncmaster/syncmaster.php';
+require_once _PS_MODULE_DIR_ . 'syncmaster/classes/SyncMasterLoader.php';
 
-// Validar token de seguridad si se accede por HTTP
-if (php_sapi_name() !== 'cli') {
-    $token = Tools::getValue('token', '');
-    if ($token !== Configuration::get('SYNCMASTER_CRON_TOKEN')) {
-        header('HTTP/1.1 403 Forbidden');
-        die('Token inválido.');
+// Desactivado (a mano o por falta de licencia) no debe hacer nada: PrestaShop no para los .php sueltos
+if (!Module::isEnabled('syncmaster')) {
+    if (php_sapi_name() !== 'cli') {
+        header('HTTP/1.1 503 Service Unavailable');
     }
+    die('SyncMaster está desactivado en esta tienda: no se procesa la cola.' . PHP_EOL);
 }
 
-// Procesar la cola (máximo 50 items por ejecución)
-$stats = SyncMasterQueue::processQueue(50);
-
-// Limpiar items viejos completados
-SyncMasterQueue::cleanup(7);
-
-// Limpiar logs viejos
-$daysLog = (int)Configuration::get('SYNCMASTER_LOG_RETENTION') ?: 30;
-SyncMasterLogger::cleanup($daysLog);
-
-$message = date('Y-m-d H:i:s') . ' | Queue: '
-    . 'OK=' . $stats['processed']
-    . ' FAIL=' . $stats['failed']
-    . ' SKIP=' . $stats['skipped'];
-
-if (php_sapi_name() === 'cli') {
-    echo $message . PHP_EOL;
-} else {
-    header('Content-Type: text/plain');
-    echo $message;
+if (php_sapi_name() !== 'cli') {
+    // Versiones antiguas que aún permiten la URL directa: se exige el token
+    if (!hash_equals(SyncMasterCron::token(), (string)Tools::getValue('token'))) {
+        header('HTTP/1.1 403 Forbidden');
+        die('Token no válido.');
+    }
+    header('Content-Type: text/plain; charset=utf-8');
 }
+
+echo SyncMasterCron::run() . PHP_EOL;

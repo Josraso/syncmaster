@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<module>
+    <name>syncmaster</name>
+    <displayName><![CDATA[SyncMaster Pro]]></displayName>
+    <version><![CDATA[2.1.0]]></version>
+    <description><![CDATA[Copia los productos de la tienda maestra a sus tiendas hijas, con ID compartido o libre, IVA e idiomas por tienda.]]></description>
+    <author><![CDATA[josra]]></author>
+    <tab><![CDATA[administration]]></tab>
+    <confirmUninstall><![CDATA[Se borrarán las conexiones, la cola y los emparejamientos de productos. ¿Seguro?]]></confirmUninstall>
+    <is_configurable>1</is_configurable>
+    <need_instance>0</need_instance>
+    <limited_countries></limited_countries>
+</module>

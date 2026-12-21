@@ -1,310 +1,290 @@
 <?php
 /**
- * SyncmasterApiModuleFrontController
+ * API entre tiendas: index.php?fc=module&module=syncmaster&controller=api&action=X
  *
- * IMPORTANTE: el nombre de la clase DEBE ser:
- *   {ModuleName en titlecase}{ControllerName en titlecase}ModuleFrontController
- *   → syncmaster + api → SyncmasterApiModuleFrontController
+ * En la HIJA:    ping, status, handshake, receive, batch
+ * En la MAESTRA: ping, info, trigger_resync, request_resend
  *
- * URL de acceso:
- *   /index.php?fc=module&module=syncmaster&controller=api&action=X
+ * Todas (menos ping) van firmadas con HMAC-SHA256 y ventana anti-repetición de 5 minutos.
  *
- * Compatible PS 1.6 → 9
+ * @author    josra
  */
 
 if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-// Cargar clases necesarias (el autoloader puede no haber corrido)
-$_smDir = dirname(__FILE__) . '/../../classes/';
-foreach ([
-    'SyncMasterVersionCompat',
-    'SyncMasterHelpers',
-    'SyncMasterSerializer',
-    'SyncMasterQueue',
-    'SyncMasterImporter',
-    'SyncMasterApi',
-] as $_smClass) {
-    if (!class_exists($_smClass)) {
-        $f = $_smDir . $_smClass . '.php';
-        if (file_exists($f)) require_once $f;
-    }
-}
-unset($_smDir, $_smClass, $f);
+require_once dirname(__FILE__) . '/../../classes/SyncMasterLoader.php';
 
 class SyncmasterApiModuleFrontController extends ModuleFrontController
 {
-    /** Forzar HTTPS si está disponible */
-    public $ssl = true;
+    public $ssl = false;
 
     public function init()
     {
-        // En PS 1.7+ indicar que es endpoint AJAX (evita renderizar el layout)
         if (version_compare(_PS_VERSION_, '1.7.0', '>=')) {
             $this->ajax = true;
         }
         parent::init();
     }
 
-    /**
-     * PS 1.7+: initContent se llama para generar el output.
-     */
+    /** Debe responder aunque la tienda esté en mantenimiento (tiendas de desarrollo) o el país restringido */
+    protected function displayMaintenancePage()
+    {
+    }
+
+    protected function displayRestrictedCountryPage()
+    {
+    }
+
     public function initContent()
     {
         $this->handleRequest();
     }
 
-    /**
-     * PS 1.6: display() se llama en lugar de initContent().
-     */
     public function display()
     {
         $this->handleRequest();
     }
 
-    // =========================================================================
-    // ROUTER
-    // =========================================================================
-
     private function handleRequest()
     {
-        // Siempre responder en JSON, sin layout
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: no-store, no-cache');
         header('X-Robots-Tag: noindex');
+        SyncMasterSchema::upgrade();
 
-        // El módulo debe estar instalado y en rol slave o both
-        $role = Configuration::get('SYNCMASTER_ROLE');
-        if (!in_array($role, ['slave', 'both'])) {
-            $this->jsonExit(403, ['error' => 'Esta tienda no está configurada como slave.']);
+        try {
+            $this->dispatchAction();
+        } catch (Exception $e) {
+            $this->jsonExit(500, ['error' => 'Error en la tienda remota: ' . $e->getMessage()]);
+        } catch (Error $e) {
+            $this->jsonExit(500, ['error' => 'Error en la tienda remota: ' . $e->getMessage()]);
+        }
+    }
+
+    private function dispatchAction()
+    {
+        $action = (string)Tools::getValue('action', '');
+        $role   = (string)Configuration::get('SYNCMASTER_ROLE');
+
+        $masterActions = ['info', 'trigger_resync', 'request_resend'];
+        $slaveActions  = ['status', 'handshake', 'receive', 'batch'];
+
+        if (in_array($action, $masterActions) && $role !== 'master') {
+            $this->jsonExit(403, ['error' => 'Esta tienda no está configurada como maestra.']);
+        }
+        if (in_array($action, $slaveActions) && $role !== 'slave') {
+            $this->jsonExit(403, ['error' => 'Esta tienda no está configurada como hija (rol actual: ' . ($role ?: 'sin elegir') . ').']);
         }
 
-        $action = Tools::getValue('action', '');
-
         switch ($action) {
-            case 'ping':      $this->handlePing();      break;
-            case 'status':    $this->handleStatus();    break;
-            case 'handshake': $this->handleHandshake(); break;
-            case 'receive':   $this->handleReceive();   break;
-            case 'batch':     $this->handleBatch();     break;
+            case 'ping':
+                $this->jsonExit(200, ['status' => 'ok', 'module' => 'syncmaster', 'role' => $role]);
+                break;
+            case 'status':
+                $this->handleStatus();
+                break;
+            case 'handshake':
+                $this->handleHandshake();
+                break;
+            case 'receive':
+                $this->handleReceive();
+                break;
+            case 'batch':
+                $this->handleBatch();
+                break;
+            case 'info':
+                $this->handleInfo();
+                break;
+            case 'trigger_resync':
+                $this->handleTriggerResync();
+                break;
+            case 'request_resend':
+                $this->handleRequestResend();
+                break;
             default:
                 $this->jsonExit(400, ['error' => 'Acción desconocida: ' . Tools::safeOutput($action)]);
         }
     }
 
     // =========================================================================
-    // AUTENTICACIÓN HMAC
+    // AUTENTICACIÓN
     // =========================================================================
 
-    /**
-     * Valida la firma HMAC de la petición.
-     * Devuelve ['body'=>..., 'payload'=>..., 'connection'=>...] o llama a jsonExit().
-     */
     private function authenticate()
     {
-        // Leer cabeceras (compatibilidad nginx/apache)
         $apiKey = $this->getHeader('X-SyncMaster-Key');
         $sig    = $this->getHeader('X-SyncMaster-Sig');
         $ts     = $this->getHeader('X-SyncMaster-TS');
-
         if (!$apiKey || !$sig || !$ts) {
-            $this->jsonExit(401, ['error' => 'Cabeceras de autenticación ausentes.']);
+            $this->jsonExit(401, ['error' => 'Faltan las cabeceras de autenticación (¿un proxy las quita?).']);
         }
-
-        // Buscar la conexión por api_key
         $connection = Db::getInstance()->getRow(
-            'SELECT * FROM `' . _DB_PREFIX_ . 'sync_connections`
-             WHERE api_key = \'' . pSQL($apiKey) . '\' AND active = 1
-             LIMIT 1'
+            'SELECT * FROM `' . _DB_PREFIX_ . 'sync_connections` WHERE api_key = \'' . pSQL($apiKey) . '\' AND active = 1'
         );
-
         if (!$connection) {
-            $this->jsonExit(401, ['error' => 'API key no válida o conexión inactiva.']);
+            $this->jsonExit(401, ['error' => 'La clave no corresponde a ninguna conexión activa de esta tienda.']);
         }
-
-        // Leer body de la petición
         $body = file_get_contents('php://input');
         if ($body === false || $body === '') {
-            $this->jsonExit(400, ['error' => 'Body de la petición vacío.']);
+            $this->jsonExit(400, ['error' => 'La petición llegó vacía (suele ser una redirección: revisa la URL de la conexión).']);
         }
-
-        // Verificar firma HMAC-SHA256 + ventana anti-replay
         if (!SyncMasterApi::verifySignature($body, $ts, $sig, $connection['api_secret'])) {
-            $this->jsonExit(401, ['error' => 'Firma HMAC no válida o timestamp expirado.']);
+            $this->jsonExit(401, ['error' => 'Firma no válida o reloj de los servidores desfasado más de 5 minutos.']);
         }
-
-        // Decodificar JSON
         $payload = json_decode($body, true);
-        if ($payload === null) {
-            $this->jsonExit(400, ['error' => 'JSON malformado en el body.']);
+        if (!is_array($payload)) {
+            $this->jsonExit(400, ['error' => 'JSON no válido en la petición.']);
         }
-
-        return [
-            'body'       => $body,
-            'payload'    => $payload,
-            'connection' => $connection,
-        ];
+        return ['payload' => $payload, 'connection' => $connection];
     }
 
     // =========================================================================
-    // HANDLERS
+    // HIJA
     // =========================================================================
-
-    private function handlePing()
-    {
-        $auth = $this->authenticate();
-        $this->jsonExit(200, [
-            'status'     => 'ok',
-            'ps_version' => _PS_VERSION_,
-            'module'     => 'syncmaster',
-            'role'       => Configuration::get('SYNCMASTER_ROLE'),
-            'ts'         => time(),
-        ]);
-    }
 
     private function handleStatus()
     {
-        $auth = $this->authenticate();
-
+        $this->authenticate();
         $this->jsonExit(200, [
-            'status'         => 'ok',
-            'ps_version'     => _PS_VERSION_,
-            'role'           => Configuration::get('SYNCMASTER_ROLE'),
-            'sync_version'   => SyncMasterSerializer::PAYLOAD_VERSION,
-            'product_count'  => (int)Db::getInstance()->getValue(
-                'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'product`'
-            ),
-            'category_count' => (int)Db::getInstance()->getValue(
-                'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'category` WHERE id_category > 2'
-            ),
-            'languages'      => SyncMasterVersionCompat::getLanguages(),
+            'status'        => 'ok',
+            'ps_version'    => _PS_VERSION_,
+            'php_version'   => PHP_VERSION,
+            'sync_version'  => SyncMasterSerializer::PAYLOAD_VERSION,
+            'product_count' => (int)Db::getInstance()->getValue('SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'product`'),
         ]);
     }
 
     private function handleHandshake()
     {
-        $auth       = $this->authenticate();
-        $connection = $auth['connection'];
-
+        $auth = $this->authenticate();
         $this->jsonExit(200, [
-            'status'     => 'ready',
-            'id_mode'    => $connection['id_mode'],
-            'ps_version' => _PS_VERSION_,
-            'languages'  => SyncMasterVersionCompat::getLanguages(),
+            'status'      => 'ready',
+            'id_mode'     => $auth['connection']['id_mode'],
+            'ps_version'  => _PS_VERSION_,
+            'php_version' => PHP_VERSION,
         ]);
+    }
+
+    private function importer(array $connection)
+    {
+        return new SyncMasterImporter($connection, SyncMasterFieldConfig::getForConnection((int)$connection['id_connection']));
     }
 
     private function handleReceive()
     {
-        $auth       = $this->authenticate();
+        $auth = $this->authenticate();
         $connection = $auth['connection'];
-        $payload    = $auth['payload'];
-        $start      = microtime(true);
+        $payload = $auth['payload'];
+        $start = microtime(true);
 
-        $fieldConfig = SyncMasterFieldConfig::getForConnection((int)$connection['id_connection']);
-
-        $importer = new SyncMasterImporter(
-            (int)$connection['id_connection'],
-            $connection['id_mode'],
-            $fieldConfig
-        );
-
-        try {
-            $result = $importer->import($payload);
-        } catch (Exception $e) {
-            $result = ['success' => false, 'error' => $e->getMessage()];
-        }
-
-        $durationMs = (int)((microtime(true) - $start) * 1000);
+        $result = $this->importer($connection)->import($payload);
 
         SyncMasterLogger::log(
             (int)$connection['id_connection'],
-            (isset($payload['entity']) ? $payload['entity'] : 'unknown'),
-            (isset($payload['master_id']) ? $payload['master_id'] : null),
-            (isset($payload['action']) ? $payload['action'] : 'upsert'),
-            $result['success'] ? 'success' : 'error',
-            (isset($result['error']) ? $result['error'] : null),
-            $durationMs
+            isset($payload['entity']) ? $payload['entity'] : 'unknown',
+            isset($payload['master_id']) ? (int)$payload['master_id'] : null,
+            isset($payload['action']) ? $payload['action'] : 'update',
+            !empty($result['success']) ? 'success' : 'error',
+            isset($result['error']) ? $result['error'] : null,
+            (int)((microtime(true) - $start) * 1000)
         );
 
-        if ($result['success']) {
+        if (!empty($result['success'])) {
             $this->jsonExit(200, array_merge(['status' => 'ok'], $result));
-        } else {
-            $this->jsonExit(422, ['error' => $result['error']]);
         }
+        $this->jsonExit(422, ['error' => isset($result['error']) ? $result['error'] : 'No se pudo importar y el importador no dio el motivo: revisa los Registros de esta tienda.']);
     }
 
     private function handleBatch()
     {
-        $auth       = $this->authenticate();
+        @set_time_limit(300);
+        $auth = $this->authenticate();
         $connection = $auth['connection'];
-        $envelope   = $auth['payload'];
-        $start      = microtime(true);
+        $envelope = $auth['payload'];
+        $start = microtime(true);
 
-        $phase    = (isset($envelope['phase']) ? $envelope['phase'] : '');
-        $batchNum = (int)(isset($envelope['batch_num']) ? $envelope['batch_num'] : 0);
-        $items    = (isset($envelope['items']) ? $envelope['items'] : []);
-
-        if (empty($items)) {
-            $this->jsonExit(200, ['status' => 'ok', 'processed' => 0]);
+        $phase    = isset($envelope['phase']) ? (string)$envelope['phase'] : '';
+        $batchNum = isset($envelope['batch_num']) ? (int)$envelope['batch_num'] : 0;
+        $items    = isset($envelope['items']) && is_array($envelope['items']) ? $envelope['items'] : [];
+        if (!$items) {
+            $this->jsonExit(200, ['status' => 'ok', 'ok' => 0, 'failed' => 0]);
         }
 
-        $fieldConfig = SyncMasterFieldConfig::getForConnection((int)$connection['id_connection']);
+        $results = $this->importer($connection)->importBatch($items, $phase);
 
-        $importer = new SyncMasterImporter(
-            (int)$connection['id_connection'],
-            $connection['id_mode'],
-            $fieldConfig
-        );
-
-        try {
-            $results = $importer->importBatch($items, $phase);
-        } catch (Exception $e) {
-            $results = ['ok' => 0, 'failed' => count($items), 'errors' => [$e->getMessage()]];
+        if ($phase !== 'stock' || $results['failed'] > 0) {
+            SyncMasterLogger::log(
+                (int)$connection['id_connection'], 'batch_' . $phase, null, 'batch_' . $batchNum,
+                $results['failed'] === 0 ? 'success' : ($results['ok'] > 0 ? 'warning' : 'error'),
+                'Lote ' . $batchNum . ': ' . $results['ok'] . ' bien, ' . $results['failed'] . ' con error'
+                    . ($results['errors'] ? ' | ' . implode(' / ', array_slice($results['errors'], 0, 3)) : ''),
+                (int)((microtime(true) - $start) * 1000)
+            );
         }
 
-        $durationMs = (int)((microtime(true) - $start) * 1000);
-
-        SyncMasterLogger::log(
-            (int)$connection['id_connection'],
-            'batch_' . $phase,
-            null,
-            'batch_' . $batchNum,
-            $results['failed'] === 0 ? 'success' : ($results['ok'] > 0 ? 'warning' : 'error'),
-            'Lote ' . $batchNum . ': OK=' . $results['ok'] . ' FAIL=' . $results['failed'],
-            $durationMs
-        );
-
-        $code = ($results['failed'] === 0) ? 200 : 207;
-        $this->jsonExit($code, [
+        $this->jsonExit($results['failed'] === 0 ? 200 : 207, [
             'status'    => $results['failed'] === 0 ? 'ok' : 'partial',
             'phase'     => $phase,
             'batch_num' => $batchNum,
             'ok'        => $results['ok'],
             'failed'    => $results['failed'],
-            'errors'    => array_slice((isset($results['errors']) ? $results['errors'] : []), 0, 10),
+            'errors'    => array_slice($results['errors'], 0, 10),
         ]);
+    }
+
+    // =========================================================================
+    // MAESTRA
+    // =========================================================================
+
+    /** Grupos de IVA e idiomas de la maestra, para que la hija haga sus mapeos */
+    private function handleInfo()
+    {
+        $auth = $this->authenticate();
+        $langs = [];
+        foreach (SyncMasterVersionCompat::getSyncLanguages(isset($auth['connection']['lang_filter']) ? $auth['connection']['lang_filter'] : '') as $l) {
+            $langs[] = ['iso' => $l['iso_code'], 'name' => $l['name']];
+        }
+        $this->jsonExit(200, [
+            'status'      => 'ok',
+            'tax_groups'  => SyncMasterVersionCompat::getTaxGroups(),
+            'languages'   => $langs,
+            'default_iso' => Language::getIsoById((int)Configuration::get('PS_LANG_DEFAULT')),
+            'country'     => Country::getIsoById((int)Configuration::get('PS_COUNTRY_DEFAULT')),
+            'ps_version'  => _PS_VERSION_,
+        ]);
+    }
+
+    private function handleTriggerResync()
+    {
+        $auth = $this->authenticate();
+        $jobId = SyncMasterInitialJob::startOrResume((int)$auth['connection']['id_connection'], !empty($auth['payload']['skip_images']));
+        $this->jsonExit(200, ['success' => true, 'job_id' => $jobId]);
+    }
+
+    private function handleRequestResend()
+    {
+        $auth = $this->authenticate();
+        $ids = isset($auth['payload']['ids']) && is_array($auth['payload']['ids']) ? array_slice($auth['payload']['ids'], 0, 500) : [];
+        foreach ($ids as $id) {
+            SyncMasterQueue::enqueue('product', (int)$id, 'update', (int)$auth['connection']['id_connection']);
+        }
+        $this->jsonExit(200, ['success' => true, 'queued' => count($ids)]);
     }
 
     // =========================================================================
     // UTILIDADES
     // =========================================================================
 
-    /**
-     * Lee una cabecera HTTP normalizando para nginx y apache.
-     */
     private function getHeader($name)
     {
-        // Formato estándar: X-SyncMaster-Key → HTTP_X_SYNCMASTER_KEY
         $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
         if (!empty($_SERVER[$serverKey])) {
             return $_SERVER[$serverKey];
         }
-        // Algunas configuraciones de apache con getallheaders()
         if (function_exists('getallheaders')) {
-            $headers = getallheaders();
-            foreach ($headers as $k => $v) {
+            foreach ((array)getallheaders() as $k => $v) {
                 if (strcasecmp($k, $name) === 0) {
                     return $v;
                 }

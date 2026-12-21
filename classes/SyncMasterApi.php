@@ -149,6 +149,54 @@ class SyncMasterApi
     // =========================================================================
 
     /**
+     * Solicita al master que inicie un job de resync completo hacia esta conexión slave.
+     * Se llama desde la tienda slave; el master debe tener rol 'master' o 'both'.
+     *
+     * @param  bool  $skipImages  Si true el job saltará la fase de imágenes (más rápido)
+     * @return array ['success'=>bool, 'job_id'=>int|null, 'error'=>string|null]
+     */
+    public function requestResync($skipImages = false)
+    {
+        $url       = $this->buildEndpointUrl('trigger_resync');
+        $payload   = json_encode(['ts' => time(), 'skip_images' => (bool)$skipImages]);
+        $timestamp = time();
+        $signature = $this->sign($payload, $timestamp);
+
+        $headers = [
+            'Content-Type: application/json',
+            'X-SyncMaster-Key: ' . $this->apiKey,
+            'X-SyncMaster-Sig: ' . $signature,
+            'X-SyncMaster-TS: '  . $timestamp,
+        ];
+
+        return $this->post($url, $payload, $headers, 30);
+    }
+
+    /** La hija pide a la maestra sus grupos de IVA e idiomas (para los mapeos) */
+    public function getMasterInfo()
+    {
+        return $this->signedPost('info', ['ts' => time()], 20);
+    }
+
+    /** La hija pide a la maestra que vuelva a enviar unos productos (tras quitar la protección) */
+    public function requestResend(array $masterIds)
+    {
+        return $this->signedPost('request_resend', ['ts' => time(), 'ids' => array_values(array_map('intval', $masterIds))], 30);
+    }
+
+    private function signedPost($action, array $data, $timeout)
+    {
+        $payload   = json_encode($data);
+        $timestamp = time();
+        return $this->post($this->buildEndpointUrl($action), $payload, [
+            'Content-Type: application/json',
+            'X-SyncMaster-Key: ' . $this->apiKey,
+            'X-SyncMaster-Sig: ' . $this->sign($payload, $timestamp),
+            'X-SyncMaster-TS: ' . $timestamp,
+        ], $timeout);
+    }
+
+    /**
      * Pregunta al slave cuántos productos tiene, versión de PS, etc.
      */
     public function getSlaveStatus()
@@ -193,17 +241,29 @@ class SyncMasterApi
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS      => 3,
+            // Sin seguir redirecciones: en un POST, cURL las repetiría como GET y sin datos
+            CURLOPT_FOLLOWLOCATION => false,
             // User agent identificativo
-            CURLOPT_USERAGENT      => 'SyncMasterPro/' . SyncMasterSerializer::PAYLOAD_VERSION
+            CURLOPT_USERAGENT      => 'SyncMaster/' . SyncMasterSerializer::PAYLOAD_VERSION
                 . ' PrestaShop/' . _PS_VERSION_,
         ]);
 
         $responseBody = curl_exec($ch);
         $httpCode     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError    = curl_error($ch);
+        $redirect     = defined('CURLINFO_REDIRECT_URL') ? (string)curl_getinfo($ch, CURLINFO_REDIRECT_URL) : '';
         curl_close($ch);
+
+        if (!$curlError && $httpCode >= 300 && $httpCode < 400) {
+            $target = $redirect ? preg_replace('#/index\.php.*$#', '', $redirect) : '';
+            return [
+                'success'   => false,
+                'error'     => 'La tienda remota redirige la petición' . ($target ? ' a ' . $target : '')
+                    . '. Pon esa dirección exacta (con https y con o sin www) en la conexión.',
+                'response'  => null,
+                'http_code' => $httpCode,
+            ];
+        }
 
         if ($curlError) {
             return [
@@ -272,6 +332,33 @@ class SyncMasterApi
     /**
      * Genera un par API Key / Secret aleatorio
      */
+    /** Código de conexión que se pega en la hija: URL de la maestra, claves y modo de ID */
+    public static function buildConnectionCode($masterUrl, $apiKey, $apiSecret, $idMode, $name)
+    {
+        return 'SM2.' . base64_encode(json_encode([
+            'u' => $masterUrl, 'k' => $apiKey, 's' => $apiSecret, 'm' => $idMode, 'n' => $name,
+        ]));
+    }
+
+    public static function parseConnectionCode($code)
+    {
+        $code = trim((string)$code);
+        if (strpos($code, 'SM2.') !== 0) {
+            return null;
+        }
+        $data = json_decode((string)base64_decode(substr($code, 4)), true);
+        if (!is_array($data) || empty($data['u']) || empty($data['k']) || empty($data['s'])) {
+            return null;
+        }
+        return [
+            'remote_url' => rtrim($data['u'], '/'),
+            'api_key'    => $data['k'],
+            'api_secret' => $data['s'],
+            'id_mode'    => isset($data['m']) && $data['m'] === 'shared' ? 'shared' : 'free',
+            'name'       => isset($data['n']) ? $data['n'] : '',
+        ];
+    }
+
     public static function generateCredentials()
     {
         return [
