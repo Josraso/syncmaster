@@ -1,8 +1,10 @@
 <?php
 /**
  * SyncMasterSerializer
- * Convierte cualquier entidad de PrestaShop a JSON normalizado v1.0
+ * Convierte las entidades de la tienda MAESTRA a un JSON normalizado.
  * Compatible PS 1.6 → 9
+ *
+ * @author    josra
  */
 
 if (!defined('_PS_VERSION_')) {
@@ -11,23 +13,23 @@ if (!defined('_PS_VERSION_')) {
 
 class SyncMasterSerializer
 {
-    const PAYLOAD_VERSION = '1.0';
+    const PAYLOAD_VERSION = '2.0';
 
     // =========================================================================
-    // PRODUCTO COMPLETO
+    // PRODUCTO
     // =========================================================================
 
     /**
-     * Serializa un producto completo a array normalizado
-     *
-     * @param  int   $idProduct
-     * @param  array $fieldConfig  Lista de campos habilitados (de sync_field_config)
-     * @return array|null
+     * @param int    $idProduct
+     * @param array  $fieldConfig  config de la conexión (sync_field_config)
+     * @param string $langFilter   CSV de ISO a enviar (vacío = todos)
+     * @param string $catFilter    CSV de categorías permitidas
+     * @param bool   $withImages   false en la carga inicial (las imágenes van en su propia fase)
      */
-    public static function serializeProduct($idProduct, array $fieldConfig = [])
+    public static function serializeProduct($idProduct, array $fieldConfig = [], $langFilter = '', $catFilter = '', $withImages = true)
     {
         $idLang    = SyncMasterVersionCompat::getDefaultLangId();
-        $languages = SyncMasterVersionCompat::getLanguages();
+        $languages = SyncMasterVersionCompat::getSyncLanguages($langFilter);
 
         $product = new Product((int)$idProduct, true, $idLang);
         if (!Validate::isLoadedObject($product)) {
@@ -38,67 +40,40 @@ class SyncMasterSerializer
             'sync_version' => self::PAYLOAD_VERSION,
             'entity'       => 'product',
             'master_id'    => (int)$idProduct,
+            'default_iso'  => Language::getIsoById($idLang),
             'timestamp'    => date('c'),
         ];
 
-        // -----------------------------------------------------------------
-        // Grupo: datos básicos
-        // -----------------------------------------------------------------
-        if (self::fieldEnabled('reference', $fieldConfig)) {
-            $data['reference'] = $product->reference;
+        foreach (['reference', 'supplier_reference', 'ean13', 'upc', 'condition', 'visibility'] as $f) {
+            if (self::fieldEnabled($f, $fieldConfig)) {
+                $data[$f] = (string)$product->$f;
+            }
         }
-        if (self::fieldEnabled('supplier_reference', $fieldConfig)) {
-            $data['supplier_reference'] = $product->supplier_reference;
+        foreach (['active', 'online_only', 'available_for_order', 'on_sale'] as $f) {
+            if (self::fieldEnabled($f, $fieldConfig)) {
+                $data[$f] = (int)(bool)$product->$f;
+            }
         }
-        if (self::fieldEnabled('ean13', $fieldConfig)) {
-            $data['ean13'] = $product->ean13;
+        if (isset($product->product_type) && $product->product_type) {
+            $data['product_type'] = $product->product_type;
         }
-        if (self::fieldEnabled('upc', $fieldConfig)) {
-            $data['upc'] = $product->upc;
-        }
-        if (self::fieldEnabled('condition', $fieldConfig)) {
-            $data['condition'] = $product->condition;
-        }
-        if (self::fieldEnabled('active', $fieldConfig)) {
-            $data['active'] = (bool)$product->active;
-        }
-        if (self::fieldEnabled('visibility', $fieldConfig)) {
-            $data['visibility'] = $product->visibility;
-        }
-        if (self::fieldEnabled('online_only', $fieldConfig)) {
-            $data['online_only'] = (bool)$product->online_only;
-        }
-        if (self::fieldEnabled('available_for_order', $fieldConfig)) {
-            $data['available_for_order'] = (bool)$product->available_for_order;
-        }
-        if (self::fieldEnabled('on_sale', $fieldConfig)) {
-            $data['on_sale'] = (bool)$product->on_sale;
+        foreach (['width', 'height', 'depth', 'weight'] as $f) {
+            if (self::fieldEnabled($f, $fieldConfig)) {
+                $data[$f] = (float)$product->$f;
+            }
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: dimensiones y peso
-        // -----------------------------------------------------------------
-        if (self::fieldEnabled('width', $fieldConfig)) {
-            $data['width'] = (float)$product->width;
-        }
-        if (self::fieldEnabled('height', $fieldConfig)) {
-            $data['height'] = (float)$product->height;
-        }
-        if (self::fieldEnabled('depth', $fieldConfig)) {
-            $data['depth'] = (float)$product->depth;
-        }
-        if (self::fieldEnabled('weight', $fieldConfig)) {
-            $data['weight'] = (float)$product->weight;
-        }
-
-        // -----------------------------------------------------------------
-        // Grupo: precios
-        // -----------------------------------------------------------------
+        // Precios (sin IVA; el precio base se lee de la BD para no arrastrar descuentos)
         if (self::fieldEnabled('price', $fieldConfig)) {
-            $data['price']           = (float)$product->price;
-            $data['price_tax_incl']  = (float)Product::getPriceStatic(
-                (int)$idProduct, true, null, 6
+            $data['price'] = (float)Db::getInstance()->getValue(
+                'SELECT price FROM `' . _DB_PREFIX_ . 'product_shop`
+                 WHERE id_product = ' . (int)$idProduct . ' AND id_shop = ' . (int)SyncMasterVersionCompat::getShopId()
             );
+            if (!$data['price']) {
+                $data['price'] = (float)Db::getInstance()->getValue(
+                    'SELECT price FROM `' . _DB_PREFIX_ . 'product` WHERE id_product = ' . (int)$idProduct
+                );
+            }
         }
         if (self::fieldEnabled('wholesale_price', $fieldConfig)) {
             $data['wholesale_price'] = (float)$product->wholesale_price;
@@ -107,195 +82,145 @@ class SyncMasterSerializer
             $data['ecotax'] = (float)$product->ecotax;
         }
         if (self::fieldEnabled('unit_price', $fieldConfig)) {
-            $data['unit_price']       = (float)$product->unit_price;
             $data['unit_price_ratio'] = (float)$product->unit_price_ratio;
+            if (property_exists($product, 'unit_price')) {
+                $data['unit_price'] = (float)$product->unit_price;
+            }
+            $data['unity'] = (string)$product->unity;
         }
         if (self::fieldEnabled('add_shipping_cost', $fieldConfig)) {
             $data['additional_shipping_cost'] = (float)$product->additional_shipping_cost;
         }
-        if (self::fieldEnabled('tax_rate', $fieldConfig)) {
-            $data['id_tax_rules_group'] = (int)$product->id_tax_rules_group;
-            $data['tax_rate']           = (float)$product->getTaxesRate(
-                new Address()
-            );
+        // Grupo de IVA: id, nombre y porcentaje en el país de la maestra (la hija lo mapea)
+        $data['tax'] = [
+            'id'   => (int)$product->id_tax_rules_group,
+            'name' => (string)Db::getInstance()->getValue(
+                'SELECT name FROM `' . _DB_PREFIX_ . 'tax_rules_group` WHERE id_tax_rules_group = ' . (int)$product->id_tax_rules_group
+            ),
+            'rate' => SyncMasterVersionCompat::getTaxGroupRate((int)$product->id_tax_rules_group),
+        ];
+        if (!self::fieldEnabled('tax_rate', $fieldConfig)) {
+            $data['tax']['no_sync'] = true; // solo informativo (para el modo «mantener precio final»)
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: fabricante y proveedor
-        // -----------------------------------------------------------------
-        if (self::fieldEnabled('manufacturer', $fieldConfig) && $product->id_manufacturer) {
-            $manufacturer = new Manufacturer((int)$product->id_manufacturer, $idLang);
+        if (self::fieldEnabled('manufacturer', $fieldConfig)) {
             $data['manufacturer'] = [
                 'id'   => (int)$product->id_manufacturer,
-                'name' => $manufacturer->name,
+                'name' => $product->id_manufacturer ? (string)Manufacturer::getNameById((int)$product->id_manufacturer) : '',
             ];
         }
-        if (self::fieldEnabled('supplier', $fieldConfig) && $product->id_supplier) {
-            $supplier = new Supplier((int)$product->id_supplier, $idLang);
+        if (self::fieldEnabled('supplier', $fieldConfig)) {
             $data['supplier'] = [
                 'id'   => (int)$product->id_supplier,
-                'name' => $supplier->name,
+                'name' => $product->id_supplier ? (string)Supplier::getNameById((int)$product->id_supplier) : '',
             ];
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: textos multiidioma
-        // -----------------------------------------------------------------
+        // Textos por idioma (ISO)
+        $textFields = ['name', 'description', 'description_short', 'available_now', 'available_later',
+            'meta_title', 'meta_description', 'meta_keywords', 'link_rewrite'];
+        $tagsByLang = self::fieldEnabled('tags', $fieldConfig) ? (Tag::getProductTags((int)$idProduct) ?: []) : null;
         $translations = [];
         foreach ($languages as $lang) {
             $productLang = new Product((int)$idProduct, false, (int)$lang['id_lang']);
-            $trans       = [];
-
-            if (self::fieldEnabled('name', $fieldConfig)) {
-                $trans['name'] = $productLang->name;
+            $trans = [];
+            foreach ($textFields as $tf) {
+                if (self::fieldEnabled($tf, $fieldConfig)) {
+                    $trans[$tf] = (string)$productLang->$tf;
+                }
             }
-            if (self::fieldEnabled('description', $fieldConfig)) {
-                $trans['description'] = $productLang->description;
+            if ($tagsByLang !== null) {
+                $trans['tags'] = isset($tagsByLang[(int)$lang['id_lang']]) ? array_values($tagsByLang[(int)$lang['id_lang']]) : [];
             }
-            if (self::fieldEnabled('description_short', $fieldConfig)) {
-                $trans['description_short'] = $productLang->description_short;
-            }
-            if (self::fieldEnabled('available_now', $fieldConfig)) {
-                $trans['available_now'] = $productLang->available_now;
-            }
-            if (self::fieldEnabled('available_later', $fieldConfig)) {
-                $trans['available_later'] = $productLang->available_later;
-            }
-            if (self::fieldEnabled('meta_title', $fieldConfig)) {
-                $trans['meta_title'] = $productLang->meta_title;
-            }
-            if (self::fieldEnabled('meta_description', $fieldConfig)) {
-                $trans['meta_description'] = $productLang->meta_description;
-            }
-            if (self::fieldEnabled('meta_keywords', $fieldConfig)) {
-                $trans['meta_keywords'] = $productLang->meta_keywords;
-            }
-            if (self::fieldEnabled('link_rewrite', $fieldConfig)) {
-                $trans['link_rewrite'] = $productLang->link_rewrite;
-            }
-            if (self::fieldEnabled('tags', $fieldConfig)) {
-                $trans['tags'] = Tag::getProductTags((int)$idProduct);
-            }
-
-            if (!empty($trans)) {
+            if ($trans) {
                 $translations[$lang['iso_code']] = $trans;
             }
         }
-        if (!empty($translations)) {
+        if ($translations) {
             $data['translations'] = $translations;
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: categorías
-        // -----------------------------------------------------------------
+        // Categorías
         if (self::fieldEnabled('categories', $fieldConfig)) {
-            $cats = SyncMasterVersionCompat::getProductCategories($idProduct);
-            $data['categories'] = array_map('intval', $cats);
-            $data['id_category_default'] = (int)$product->id_category_default;
-
-            // Datos de categorías (nombre para modo free ID)
-            $catDetails = [];
-            foreach ($data['categories'] as $idCat) {
-                $cat = new Category((int)$idCat, $idLang);
-                if (Validate::isLoadedObject($cat)) {
-                    $catDetails[(int)$idCat] = [
-                        'id'        => (int)$idCat,
-                        'name'      => $cat->name,
-                        'id_parent' => (int)$cat->id_parent,
-                    ];
-                }
+            $cats = array_map('intval', SyncMasterVersionCompat::getProductCategories($idProduct));
+            if (!empty($catFilter)) {
+                $allowed = array_filter(array_map('intval', explode(',', $catFilter)));
+                $cats = array_values(array_filter($cats, function ($cid) use ($allowed) {
+                    return in_array($cid, $allowed);
+                }));
             }
-            $data['category_details'] = $catDetails;
+            $data['categories'] = $cats;
+            $defaultCat = (int)$product->id_category_default;
+            if (!empty($cats) && !in_array($defaultCat, $cats)) {
+                $defaultCat = $cats[0];
+            }
+            $data['id_category_default'] = $defaultCat;
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: características (features)
-        // -----------------------------------------------------------------
+        // Características (con nombre y valor en cada idioma)
         if (self::fieldEnabled('features', $fieldConfig)) {
-            $features = SyncMasterVersionCompat::getProductFeatures($idProduct, $idLang);
-            $serializedFeatures = [];
-            foreach ($features as $feature) {
-                $featureLangs = [];
+            $serialized = [];
+            foreach (SyncMasterVersionCompat::getProductFeatures($idProduct, $idLang) as $feature) {
+                $langs = [];
                 foreach ($languages as $lang) {
-                    $fvLang = Db::getInstance()->getRow(
-                        'SELECT fvl.value, fl.name as feature_name
+                    $row = Db::getInstance()->getRow(
+                        'SELECT fvl.value, fl.name AS feature_name
                          FROM `' . _DB_PREFIX_ . 'feature_value_lang` fvl
                          LEFT JOIN `' . _DB_PREFIX_ . 'feature_lang` fl
-                             ON fl.id_feature = ' . (int)$feature['id_feature'] . '
-                             AND fl.id_lang = ' . (int)$lang['id_lang'] . '
+                             ON fl.id_feature = ' . (int)$feature['id_feature'] . ' AND fl.id_lang = ' . (int)$lang['id_lang'] . '
                          WHERE fvl.id_feature_value = ' . (int)$feature['id_feature_value'] . '
-                         AND fvl.id_lang = ' . (int)$lang['id_lang']
+                           AND fvl.id_lang = ' . (int)$lang['id_lang']
                     );
-                    if ($fvLang) {
-                        $featureLangs[$lang['iso_code']] = [
-                            'feature_name' => $fvLang['feature_name'],
-                            'value'        => $fvLang['value'],
-                        ];
+                    if ($row) {
+                        $langs[$lang['iso_code']] = ['feature_name' => $row['feature_name'], 'value' => $row['value']];
                     }
                 }
-                $serializedFeatures[] = [
+                $serialized[] = [
                     'id_feature'       => (int)$feature['id_feature'],
                     'id_feature_value' => (int)$feature['id_feature_value'],
-                    'langs'            => $featureLangs,
+                    'langs'            => $langs,
                 ];
             }
-            $data['features'] = $serializedFeatures;
+            $data['features'] = $serialized;
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: atributos/combinaciones
-        // -----------------------------------------------------------------
         if (self::fieldEnabled('attributes', $fieldConfig)) {
             $data['combinations'] = self::serializeCombinations($idProduct, $idLang, $languages);
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: imágenes
-        // -----------------------------------------------------------------
-        if (self::fieldEnabled('images', $fieldConfig)) {
-            $data['images'] = self::serializeImages($idProduct, $idLang);
+        if ($withImages && self::fieldEnabled('images', $fieldConfig)) {
+            $data['images'] = self::serializeImages($idProduct, $languages);
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: stock
-        // -----------------------------------------------------------------
         if (self::fieldEnabled('quantity', $fieldConfig)) {
-            $data['stock'] = [
-                'quantity'    => SyncMasterVersionCompat::getProductStock($idProduct, 0),
-                'out_of_stock' => SyncMasterVersionCompat::getProductOutOfStock($idProduct),
-            ];
+            $data['stock'] = ['quantity' => SyncMasterVersionCompat::getProductStock($idProduct, 0)];
+        }
+        if (self::fieldEnabled('out_of_stock', $fieldConfig)) {
+            $data['stock']['out_of_stock'] = (int)SyncMasterVersionCompat::getProductOutOfStock($idProduct);
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: tipo de producto (virtual, pack)
-        // -----------------------------------------------------------------
         if (self::fieldEnabled('virtual_products', $fieldConfig)) {
-            $data['is_virtual'] = (bool)$product->is_virtual;
-        }
-        if (self::fieldEnabled('product_pack', $fieldConfig)) {
-            $data['cache_is_pack'] = (bool)$product->cache_is_pack;
-            if ($product->cache_is_pack) {
-                $data['pack_items'] = Pack::getItems((int)$idProduct, $idLang);
-            }
+            $data['is_virtual'] = (int)(bool)$product->is_virtual;
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: productos relacionados (accessories)
-        // -----------------------------------------------------------------
         if (self::fieldEnabled('product_accessories', $fieldConfig)) {
-            $accessories = $product->getAccessories($idLang);
-            $data['accessories'] = array_map(function ($acc) {
-                return (int)$acc['id_product'];
-            }, $accessories ?: []);
+            $accessories = Db::getInstance()->executeS(
+                'SELECT id_product_2 FROM `' . _DB_PREFIX_ . 'accessory` WHERE id_product_1 = ' . (int)$idProduct
+            ) ?: [];
+            $data['accessories'] = array_map('intval', array_column($accessories, 'id_product_2'));
         }
 
-        // -----------------------------------------------------------------
-        // Grupo: personalización
-        // -----------------------------------------------------------------
         if (self::fieldEnabled('customizable', $fieldConfig)) {
-            $data['customizable']        = (int)$product->customizable;
-            $data['uploadable_files']    = (int)$product->uploadable_files;
-            $data['text_fields']         = (int)$product->text_fields;
+            $data['customizable']     = (int)$product->customizable;
+            $data['uploadable_files'] = (int)$product->uploadable_files;
+            $data['text_fields']      = (int)$product->text_fields;
+        }
+
+        // Precios especiales: si la casilla está desactivada, la hija borra los que recibió antes
+        if (self::fieldEnabled('discounts', $fieldConfig)) {
+            $data['specific_prices'] = self::serializeSpecificPrices($idProduct);
+        } else {
+            $data['specific_prices_off'] = true;
         }
 
         return $data;
@@ -314,7 +239,6 @@ class SyncMasterSerializer
 
         $result = [];
         $seen   = [];
-
         foreach ($combinations as $comb) {
             $idComb = (int)$comb['id_product_attribute'];
             if (isset($seen[$idComb])) {
@@ -324,62 +248,59 @@ class SyncMasterSerializer
 
             $combData = [
                 'id_product_attribute' => $idComb,
-                'reference'            => isset($comb['reference']) ? $comb['reference'] : '',
-                'ean13'                => isset($comb['ean13']) ? $comb['ean13'] : '',
-                'upc'                  => isset($comb['upc']) ? $comb['upc'] : '',
-                'price'                => (float)(isset($comb['price']) ? $comb['price'] : 0),
-                'weight'               => (float)(isset($comb['weight']) ? $comb['weight'] : 0),
-                'is_default'           => (bool)(isset($comb['default_on']) ? $comb['default_on'] : false),
-                'quantity'             => SyncMasterVersionCompat::getProductStock(
-                    $idProduct, $idComb
-                ),
-                'attributes'           => [],
+                'reference'  => isset($comb['reference']) ? $comb['reference'] : '',
+                'ean13'      => isset($comb['ean13']) ? $comb['ean13'] : '',
+                'upc'        => isset($comb['upc']) ? $comb['upc'] : '',
+                'price'      => (float)(isset($comb['price']) ? $comb['price'] : 0),
+                'weight'     => (float)(isset($comb['weight']) ? $comb['weight'] : 0),
+                'is_default' => !empty($comb['default_on']),
+                'quantity'   => SyncMasterVersionCompat::getProductStock($idProduct, $idComb),
+                'attributes' => [],
             ];
 
-            // Obtener todos los atributos de esta combinación
             $attrs = Db::getInstance()->executeS(
-                'SELECT a.id_attribute, ag.id_attribute_group,
-                        al.name as attr_name, agl.name as group_name,
+                'SELECT a.id_attribute, ag.id_attribute_group, al.name AS attr_name, agl.name AS group_name,
                         ag.is_color_group, a.color
                  FROM `' . _DB_PREFIX_ . 'product_attribute_combination` pac
-                 INNER JOIN `' . _DB_PREFIX_ . 'attribute` a
-                     ON a.id_attribute = pac.id_attribute
-                 INNER JOIN `' . _DB_PREFIX_ . 'attribute_group` ag
-                     ON ag.id_attribute_group = a.id_attribute_group
-                 LEFT JOIN `' . _DB_PREFIX_ . 'attribute_lang` al
-                     ON al.id_attribute = a.id_attribute
-                     AND al.id_lang = ' . (int)$idLang . '
-                 LEFT JOIN `' . _DB_PREFIX_ . 'attribute_group_lang` agl
-                     ON agl.id_attribute_group = ag.id_attribute_group
-                     AND agl.id_lang = ' . (int)$idLang . '
+                 INNER JOIN `' . _DB_PREFIX_ . 'attribute` a ON a.id_attribute = pac.id_attribute
+                 INNER JOIN `' . _DB_PREFIX_ . 'attribute_group` ag ON ag.id_attribute_group = a.id_attribute_group
+                 LEFT JOIN `' . _DB_PREFIX_ . 'attribute_lang` al ON al.id_attribute = a.id_attribute AND al.id_lang = ' . (int)$idLang . '
+                 LEFT JOIN `' . _DB_PREFIX_ . 'attribute_group_lang` agl ON agl.id_attribute_group = ag.id_attribute_group AND agl.id_lang = ' . (int)$idLang . '
                  WHERE pac.id_product_attribute = ' . (int)$idComb
-            );
+            ) ?: [];
 
             foreach ($attrs as $attr) {
+                $groupNames = [];
+                $attrNames  = [];
+                foreach ($languages as $lang) {
+                    $groupNames[$lang['iso_code']] = (string)Db::getInstance()->getValue(
+                        'SELECT name FROM `' . _DB_PREFIX_ . 'attribute_group_lang`
+                         WHERE id_attribute_group = ' . (int)$attr['id_attribute_group'] . ' AND id_lang = ' . (int)$lang['id_lang']
+                    );
+                    $attrNames[$lang['iso_code']] = (string)Db::getInstance()->getValue(
+                        'SELECT name FROM `' . _DB_PREFIX_ . 'attribute_lang`
+                         WHERE id_attribute = ' . (int)$attr['id_attribute'] . ' AND id_lang = ' . (int)$lang['id_lang']
+                    );
+                }
                 $combData['attributes'][] = [
                     'id_attribute_group' => (int)$attr['id_attribute_group'],
                     'id_attribute'       => (int)$attr['id_attribute'],
                     'group_name'         => $attr['group_name'],
                     'attr_name'          => $attr['attr_name'],
+                    'group_names'        => $groupNames,
+                    'attr_names'         => $attrNames,
                     'is_color_group'     => (bool)$attr['is_color_group'],
                     'color'              => $attr['color'],
                 ];
             }
 
-            // Imágenes de la combinación
             $combImages = Db::getInstance()->executeS(
-                'SELECT id_image FROM `' . _DB_PREFIX_ . 'product_attribute_image`
-                 WHERE id_product_attribute = ' . (int)$idComb
-            );
-            $combImages = $combImages ?: [];
-            $combData['images'] = array_map(
-                array('SyncMasterSerializer', '_toInt'),
-                array_column($combImages, 'id_image')
-            );
+                'SELECT id_image FROM `' . _DB_PREFIX_ . 'product_attribute_image` WHERE id_product_attribute = ' . (int)$idComb
+            ) ?: [];
+            $combData['images'] = array_map('intval', array_column($combImages, 'id_image'));
 
             $result[] = $combData;
         }
-
         return $result;
     }
 
@@ -387,43 +308,93 @@ class SyncMasterSerializer
     // IMÁGENES
     // =========================================================================
 
-    private static function serializeImages($idProduct, $idLang)
+    private static function serializeImages($idProduct, $languages)
     {
-        $images  = SyncMasterVersionCompat::getProductImages($idProduct, $idLang);
-        $cover   = SyncMasterVersionCompat::getProductCoverImage($idProduct);
-        $result  = [];
-        $baseUrl = SyncMasterVersionCompat::getShopBaseUrl();
+        $rows = Db::getInstance()->executeS(
+            'SELECT id_image, position, cover FROM `' . _DB_PREFIX_ . 'image`
+             WHERE id_product = ' . (int)$idProduct . ' ORDER BY position ASC'
+        ) ?: [];
+        $result = [];
+        foreach ($rows as $img) {
+            $item = self::serializeImage((int)$img['id_image'], $languages);
+            if ($item) {
+                $result[] = $item;
+            }
+        }
+        return $result;
+    }
 
-        foreach ($images as $img) {
-            $idImage = (int)$img['id_image'];
-            $result[] = [
-                'id_image'   => $idImage,
-                'position'   => (int)$img['position'],
-                'is_cover'   => $cover && (int)$cover['id_image'] === $idImage,
-                'legend'     => isset($img['legend']) ? $img['legend'] : '',
-                // URL para que la slave descargue directamente
-                'url'        => $baseUrl . '/img/p/' . Image::getImgFolderStatic($idImage)
-                    . $idImage . '.jpg',
-                // URLs de tipos de imagen estándar
-                'url_home'   => SyncMasterVersionCompat::getImageUrl(
-                    $idProduct, $idImage, 'home_default'
-                ),
-                'url_large'  => SyncMasterVersionCompat::getImageUrl(
-                    $idProduct, $idImage, 'large_default'
-                ),
+    /** Una imagen: URL del original (también con carpetas antiguas), portada, posición y leyendas */
+    public static function serializeImage($idImage, $languages = null)
+    {
+        $image = new Image((int)$idImage);
+        if (!Validate::isLoadedObject($image)) {
+            return null;
+        }
+        if ($languages === null) {
+            $languages = SyncMasterVersionCompat::getSyncLanguages('');
+        }
+        $legends = [];
+        foreach ($languages as $lang) {
+            $legends[$lang['iso_code']] = (string)Db::getInstance()->getValue(
+                'SELECT legend FROM `' . _DB_PREFIX_ . 'image_lang` WHERE id_image = ' . (int)$idImage . ' AND id_lang = ' . (int)$lang['id_lang']
+            );
+        }
+        return [
+            'entity'     => 'image',
+            'id_image'   => (int)$idImage,
+            'id_product' => (int)$image->id_product,
+            'position'   => (int)$image->position,
+            'is_cover'   => (bool)$image->cover,
+            'legends'    => $legends,
+            'url'        => SyncMasterVersionCompat::getShopBaseUrl() . '/img/p/' . $image->getExistingImgPath() . '.jpg',
+        ];
+    }
+
+    // =========================================================================
+    // PRECIOS ESPECIALES
+    // =========================================================================
+
+    /** Solo los generales (sin cliente ni carrito ni regla de catálogo); grupo y país por nombre/ISO */
+    private static function serializeSpecificPrices($idProduct)
+    {
+        $rows = Db::getInstance()->executeS(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'specific_price`
+             WHERE id_product = ' . (int)$idProduct . '
+               AND id_customer = 0 AND id_cart = 0 AND id_specific_price_rule = 0'
+        ) ?: [];
+        $idLang = SyncMasterVersionCompat::getDefaultLangId();
+        $out = [];
+        foreach ($rows as $r) {
+            $out[] = [
+                'id'                   => (int)$r['id_specific_price'],
+                'id_product_attribute' => (int)$r['id_product_attribute'],
+                'group'                => (int)$r['id_group'] ? (string)Db::getInstance()->getValue(
+                    'SELECT name FROM `' . _DB_PREFIX_ . 'group_lang` WHERE id_group = ' . (int)$r['id_group'] . ' AND id_lang = ' . (int)$idLang
+                ) : '',
+                'country'              => (int)$r['id_country'] ? (string)Country::getIsoById((int)$r['id_country']) : '',
+                'currency'             => (int)$r['id_currency'] ? (string)Db::getInstance()->getValue(
+                    'SELECT iso_code FROM `' . _DB_PREFIX_ . 'currency` WHERE id_currency = ' . (int)$r['id_currency']
+                ) : '',
+                'from_quantity'        => (int)$r['from_quantity'],
+                'price'                => (float)$r['price'],
+                'reduction'            => (float)$r['reduction'],
+                'reduction_tax'        => isset($r['reduction_tax']) ? (int)$r['reduction_tax'] : 1,
+                'reduction_type'       => $r['reduction_type'],
+                'from'                 => $r['from'],
+                'to'                   => $r['to'],
             ];
         }
-
-        return $result;
+        return $out;
     }
 
     // =========================================================================
     // CATEGORÍA
     // =========================================================================
 
-    public static function serializeCategory($idCategory)
+    public static function serializeCategory($idCategory, $langFilter = '')
     {
-        $languages = SyncMasterVersionCompat::getLanguages();
+        $languages = SyncMasterVersionCompat::getSyncLanguages($langFilter);
         $idLang    = SyncMasterVersionCompat::getDefaultLangId();
 
         $category = new Category((int)$idCategory, $idLang);
@@ -435,56 +406,50 @@ class SyncMasterSerializer
             'sync_version' => self::PAYLOAD_VERSION,
             'entity'       => 'category',
             'master_id'    => (int)$idCategory,
+            'default_iso'  => Language::getIsoById($idLang),
             'timestamp'    => date('c'),
             'id_parent'    => (int)$category->id_parent,
-            'active'       => (bool)$category->active,
-            'position'     => (int)$category->position,
+            'active'       => (int)(bool)$category->active,
+            'name'         => (string)$category->name,
             'translations' => [],
         ];
-
-        // Datos del padre (para modo free ID)
-        if ($category->id_parent > 2) {
-            $parentCat = new Category((int)$category->id_parent, $idLang);
-            if (Validate::isLoadedObject($parentCat)) {
-                $data['parent_name'] = $parentCat->name;
-            }
-        }
-
         foreach ($languages as $lang) {
             $catLang = new Category((int)$idCategory, (int)$lang['id_lang']);
             $data['translations'][$lang['iso_code']] = [
-                'name'             => $catLang->name,
-                'description'      => $catLang->description,
-                'link_rewrite'     => $catLang->link_rewrite,
-                'meta_title'       => $catLang->meta_title,
-                'meta_description' => $catLang->meta_description,
-                'meta_keywords'    => $catLang->meta_keywords,
+                'name'             => (string)$catLang->name,
+                'description'      => (string)$catLang->description,
+                'link_rewrite'     => (string)$catLang->link_rewrite,
+                'meta_title'       => (string)$catLang->meta_title,
+                'meta_description' => (string)$catLang->meta_description,
+                'meta_keywords'    => (string)$catLang->meta_keywords,
             ];
         }
 
-        // Imagen de categoría
-        $imgPath = _PS_CAT_IMG_DIR_ . $idCategory . '.jpg';
+        $imgPath = _PS_CAT_IMG_DIR_ . (int)$idCategory . '.jpg';
         if (file_exists($imgPath)) {
-            $baseUrl = SyncMasterVersionCompat::getShopBaseUrl();
-            $data['image_url'] = $baseUrl . '/img/c/' . $idCategory . '.jpg';
+            $data['image_url']  = SyncMasterVersionCompat::getShopBaseUrl() . '/img/c/' . (int)$idCategory . '.jpg';
+            $data['image_hash'] = md5_file($imgPath);
         }
-
+        $thumbPath = _PS_CAT_IMG_DIR_ . (int)$idCategory . '_thumb.jpg';
+        if (file_exists($thumbPath)) {
+            $data['thumb_url'] = SyncMasterVersionCompat::getShopBaseUrl() . '/img/c/' . (int)$idCategory . '_thumb.jpg';
+        }
         return $data;
     }
 
     // =========================================================================
-    // STOCK RÁPIDO (solo cantidad, sin datos completos del producto)
+    // STOCK
     // =========================================================================
 
     public static function serializeStock($idProduct, $idProductAttribute, $quantity)
     {
         return [
-            'sync_version'          => self::PAYLOAD_VERSION,
-            'entity'                => 'stock',
-            'master_id'             => (int)$idProduct,
-            'id_product_attribute'  => (int)$idProductAttribute,
-            'quantity'              => (int)$quantity,
-            'timestamp'             => date('c'),
+            'sync_version'         => self::PAYLOAD_VERSION,
+            'entity'               => 'stock',
+            'master_id'            => (int)$idProduct,
+            'id_product_attribute' => (int)$idProductAttribute,
+            'quantity'             => (int)$quantity,
+            'timestamp'            => date('c'),
         ];
     }
 
@@ -492,26 +457,22 @@ class SyncMasterSerializer
     // UTILIDADES
     // =========================================================================
 
-    /**
-     * Comprueba si un campo está habilitado en la config de sincronización.
-     * Si fieldConfig está vacío (sin restricciones), todos los campos van.
-     */
+    /** Sin config (conexión antigua sin filas) → todo menos los precios especiales */
     private static function fieldEnabled($fieldName, array $fieldConfig)
     {
         if (empty($fieldConfig)) {
-            return true;
+            return $fieldName !== 'discounts';
         }
         return !empty($fieldConfig[$fieldName]) && (bool)$fieldConfig[$fieldName]['sync_enabled'];
     }
 
-    /**
-     * Genera un hash de campo para el tracker if_untouched
-     */
     public static function hashField($value)
     {
         return md5(serialize($value));
     }
 
-    /** Helper compatible PHP 5.6 para array_map */
-    public static function _toInt($v) { return (int)$v; }
+    public static function _toInt($v)
+    {
+        return (int)$v;
+    }
 }
